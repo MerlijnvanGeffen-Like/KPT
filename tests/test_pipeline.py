@@ -18,11 +18,13 @@ from kpt.core import (
     _plan_index,
     _resolve_plan,
     build_customer_pdf,
+    build_customer_pdf_rows,
     collapse_detail_summaries,
     dedupe_report_rows,
     dmy_iso,
     list_pdf_customers,
     parse_all_reports,
+    parse_week_files,
 )
 from maak_pdf_per_klant import make_pdf_bytes
 
@@ -54,9 +56,90 @@ class PipelineTests(unittest.TestCase):
         lief = trx(country="BE", spec="Liefkenshoektunnel", entry="05600000 - LHT", km=0, eur=17.6)
         blank = trx(country="NL", spec="Blankenburg", product="Blankenburg", entry="RIGHT", km=0, eur=10.06)
         road = trx(country="BE", spec="Belgian toll roads", entry="Flanders Region - A13", km=20, eur=5.96)
+        gantry = trx(
+            country="NL",
+            spec="Dutch toll roads",
+            product="Toll",
+            entry="A10 Coentunnel Noord",
+            road="Vlaardingen",
+            km=12,
+            eur=2.4,
+        )
         self.assertEqual(_tunnel_label(lief), "Liefkenshoek")
         self.assertEqual(_tunnel_label(blank), "Blankenburg")
         self.assertEqual(_tunnel_label(road), "")
+        self.assertEqual(_tunnel_label(gantry), "")
+        self.assertEqual(
+            _tunnel_label(trx(country="NL", spec="Coentunnel", product="Toll", km=4, eur=4.92)),
+            "",
+        )
+        self.assertEqual(
+            _tunnel_label(trx(country="NL", spec="Beneluxtunnel", product="Heinenoordtunnel", km=0, eur=11.18)),
+            "",
+        )
+        self.assertEqual(
+            _tunnel_label(trx(country="NL", spec="Blankenburg", product="Blankenburg", km=168.6, eur=26.30)),
+            "",
+        )
+        self.assertEqual(
+            _tunnel_label(trx(country="NL", spec="Blankenburg", product="Blankenburg", km=4.2, eur=9.49)),
+            "Blankenburg",
+        )
+        for spec, entry in (
+            ("Dutch toll roads", "Heinenoord"),
+            ("Dutch toll roads", "Beneluxtunnel"),
+            ("Belgian toll roads", "Westerschelde"),
+            ("French toll roads - TISPL", "SANEF"),
+            ("German toll roads", "Sluiskil"),
+        ):
+            self.assertEqual(
+                _tunnel_label(trx(spec=spec, product="Toll", entry=entry, road=entry, km=10, eur=3)),
+                "",
+            )
+
+    def test_vos_keeps_only_the_real_tunnel_fee(self):
+        """Poortnamen blijven tol. Alleen Blankenburg is de tunnel van 01-BZR-1."""
+        import openpyxl
+
+        workbook = openpyxl.Workbook()
+        vos = workbook.active
+        vos.title = "02-10-2026"
+        vos.append(["Klant", "Auto", "Rit", "Omschrijving", "", "Km", "Kenteken"])
+        vos.append(["Vos", "1", "1", "Krefeld Venlo Poeldijk", "", 535, "01-BZR-1"])
+        erp = workbook.create_sheet("29-09-2026")
+        erp.append(["Klant", "Auto", "Rit", "Omschrijving", "", "Km", "Kenteken"])
+        erp.append(["J. van Erp", "1", "1", "Tilburg-Naaldwijk-Genderen", "", 420, "67-BPL-1"])
+        buffer = BytesIO()
+        workbook.save(buffer)
+        header = (
+            "Trx ID;Trx Date;Truck PlateNr;Trx Country;Distance KM;Total Amt (EUR);"
+            "Billing Status;Road Name;Entry Terminal;Spec Page;Prod Descr;Trx Amt (EUR)"
+        )
+        report = "\n".join(
+            [
+                header,
+                "1;02/10/2026;01-BZR-1;DE;82.1;28.55;Billed;;Krefeld;German toll roads;Toll",
+                "2;02/10/2026;01-BZR-1;NL;201.0;31.34;Billed;;A73;Dutch toll roads;Toll",
+                "3;02/10/2026;01-BZR-1;NL;12.0;10.00;Billed;Vlaardingen;A10 Coentunnel Noord;Dutch toll roads;Toll",
+                "4;02/10/2026;01-BZR-1;NL;8.0;8.50;Billed;;Beneluxtunnel;Dutch toll roads;Toll",
+                "5;02/10/2026;01-BZR-1;NL;6.0;7.80;Billed;;Heinenoordtunnel;Dutch toll roads;Toll",
+                "6;02/10/2026;01-BZR-1;NL;0;10.06;Billed;;RIGHT;Blankenburg;Blankenburg;9.49",
+                "7;29/09/2026;67-BPL-1;NL;40.0;4.92;Billed;;Coentunnel;Dutch toll roads;Toll",
+                "8;29/09/2026;67-BPL-1;NL;20.0;11.18;Billed;;Beneluxtunnel;Coentunnel;Toll",
+                "9;29/09/2026;67-BPL-1;NL;30.0;31.99;Billed;Vlaardingen;Heinenoord;Dutch toll roads;Toll",
+            ]
+        )
+        uploaded = {
+            "Week 40-2026.xlsx": {"data": buffer.getvalue(), "mtime": 1, "kind": "planning"},
+            "report.csv": {"data": report.encode(), "mtime": 2, "kind": "report"},
+        }
+        _meta, by_customer = build_customer_pdf_rows("Week 40-2026", uploaded)
+        vos_nl = next(row for row in by_customer["Vos"] if row["country"] == "Nederland")
+        self.assertAlmostEqual(vos_nl["eur"], 57.64)
+        self.assertAlmostEqual(vos_nl["tunnelEur"], 9.49)
+        erp_nl = by_customer["J. van Erp"][0]
+        self.assertAlmostEqual(erp_nl["eur"], 48.09)
+        self.assertAlmostEqual(erp_nl["tunnelEur"], 0.0)
 
     def test_local_login_session_is_remembered(self):
         session_id = "test-local-login"
@@ -213,6 +296,25 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(by_country["Nederland"], 20.0)
         self.assertEqual(by_country["Frankrijk"], 700.0)
         self.assertEqual(sum(by_country.values()), 760.0)
+
+    def test_same_week_file_twice_does_not_double_km(self):
+        import openpyxl
+
+        workbook = openpyxl.Workbook()
+        sheet = workbook.active
+        sheet.title = "02-10-2026"
+        sheet.append(["Klant", "Auto", "Rit", "Omschrijving", "", "Km", "Kenteken"])
+        sheet.append(["Vos", "1", "1", "Krefeld Venlo Poeldijk", "", 535, "01-BZR-1"])
+        buffer = BytesIO()
+        workbook.save(buffer)
+        data = buffer.getvalue()
+        uploaded = {
+            "Week 40-2026.xlsx": {"data": data, "mtime": 1, "kind": "planning"},
+            "Week 40-2026 (1).xlsx": {"data": data, "mtime": 2, "kind": "planning"},
+        }
+        rows = parse_week_files(uploaded)["rows"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["km"], 535)
 
     def test_toll_is_assigned_to_only_one_week(self):
         def plan(week, day, ritnr):

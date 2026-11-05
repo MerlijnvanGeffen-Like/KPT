@@ -211,6 +211,8 @@ def report_row_from_map(row: dict) -> dict | None:
     country = pick(row, "Trx Country", "Land")
     km = round(money(pick(row, "Distance KM", "KM")), 3)
     eur = round(money(pick(row, "Total Amt (EUR)", "Trx Amt (EUR)", "Tol EUR", "Tol")), 2)
+    trx_raw = pick(row, "Trx Amt (EUR)")
+    trx_eur = round(money(trx_raw), 2) if trx_raw else 0.0
     return {
         "id": pick(row, "Trx ID", "ID"),
         "date": pick(row, "Trx Date", "Datum"),
@@ -219,6 +221,7 @@ def report_row_from_map(row: dict) -> dict | None:
         "plateRaw": plate_raw,
         "km": _correct_french_km(km, eur, country),
         "eur": eur,
+        "trxEur": trx_eur,
         "road": pick(row, "Road Name", "Weg"),
         "entry": pick(row, "Entry Terminal"),
         "exit": pick(row, "Exit Terminal"),
@@ -518,8 +521,25 @@ def parse_week_files(uploaded: dict) -> dict:
         except Exception as exc:
             return {"error": f"{path.name}: {exc}", "files": files, "rows": []}
 
-    grouped: dict[tuple[str, str, str], dict] = {}
+    seen_trips: set[tuple] = set()
+    unique_trips = []
     for trip in trips:
+        identity = (
+            trip["week"],
+            trip["date"],
+            trip["plate"],
+            trip["customer"],
+            round(float(trip["km"] or 0), 1),
+            trip["tripNumber"],
+            trip["desc"],
+        )
+        if identity in seen_trips:
+            continue
+        seen_trips.add(identity)
+        unique_trips.append(trip)
+
+    grouped: dict[tuple[str, str, str], dict] = {}
+    for trip in unique_trips:
         key = (trip["week"], trip["date"], trip["plate"])
         item = grouped.setdefault(
             key,
@@ -857,38 +877,55 @@ def normalize_country(value: str) -> str:
     return aliases.get(key, raw)
 
 
+# Alleen een los product. Een tolpoort die toevallig zo heet (Coen, Benelux,
+# Heinenoord, Vlaardingen) blijft gewone tol, voor elke klant en elke week.
 _TUNNEL_LABELS = (
     ("liefkenshoek", "Liefkenshoek"),
     ("blankenburg", "Blankenburg"),
-    ("westerschelde", "Westerschelde"),
-    ("kennedytunnel", "Kennedy"),
-    ("coentunnel", "Coen"),
-    ("beneluxtunnel", "Benelux"),
-    ("sluiskil", "Sluiskil"),
-    ("drechttunnel", "Drecht"),
-    ("heinenoord", "Heinenoord"),
-    ("kiltunnel", "Kil"),
-    ("vlaardingen", "Vlaardingen"),
-    ("wijkertunnel", "Wijker"),
-    ("zeeburgertunnel", "Zeeburger"),
 )
+# Vaste passageprijs 2026. Kilometertol (NL/BE/DE) blijft daar ruim onder.
+_FLAT_TUNNEL_EUR = (1.57, 4.40, 6.20, 8.00, 9.49, 17.60, 21.90, 25.00)
+
+
+def _is_distance_toll(row: dict) -> bool:
+    """Kilometertol, geen vaste tunnelpassage. Geldt voor elk land en elke week."""
+    km = float(row.get("km") or 0)
+    eur = float(row.get("eur") or 0)
+    if km <= 0 or eur <= 0:
+        return False
+    if any(abs(round(eur, 2) - fee) < 0.02 for fee in _FLAT_TUNNEL_EUR):
+        return False
+    return (eur / km) < 1.0
 
 
 def _tunnel_label(row: dict) -> str:
-    """Korte tunnelnaam. De kolom heet al Tunnel, dus geen lange omschrijving."""
-    blob = " ".join(
-        str(row.get(key) or "")
-        for key in ("spec", "product", "road", "entry", "exit", "tsp")
-    )
-    compact = re.sub(r"[^a-z0-9]+", "", blob.lower())
-    if "lht" in compact or "liefkenshoek" in compact:
-        return "Liefkenshoek"
+    """Alleen een vaste heffing voor Liefkenshoek of Blankenburg.
+
+    Kilometertol blijft Tol, ook als de poort Coentunnel, Benelux, Heinenoord
+    of Vlaardingen heet, en ook als het product die naam draagt. De poortnaam,
+    het land en het woord tunnel maken een regel nog geen tunnel.
+    """
+    if _is_distance_toll(row):
+        return ""
+    raw = " ".join(str(row.get(key) or "") for key in ("spec", "product"))
+    lowered = raw.lower()
+    if any(marker in lowered for marker in ("toll road", "toll roads", "tolweg", "tolwegen")):
+        return ""
+    compact = re.sub(r"[^a-z0-9]+", "", lowered)
+    if not compact:
+        return ""
     for needle, label in _TUNNEL_LABELS:
         if needle in compact:
             return label
-    if "tunnel" in compact:
-        return "Tunnel"
     return ""
+
+
+def _passage_eur(row: dict) -> float:
+    """De tunnelprijs zelf, zonder administratiekosten van de leverancier."""
+    passage = float(row.get("trxEur") or 0)
+    if passage > 0:
+        return passage
+    return float(row.get("eur") or 0)
 
 
 def _split_amount(total: float, weights: list[float]) -> list[float]:
@@ -1078,7 +1115,7 @@ def build_customer_pdf_rows(
         )
         item["ritten"] += 1
         if tunnel:
-            item["tunnelEur"] += transaction["eur"]
+            item["tunnelEur"] += _passage_eur(transaction)
             if tunnel not in item["tunnels"]:
                 item["tunnels"].append(tunnel)
         else:
