@@ -141,6 +141,54 @@ class PipelineTests(unittest.TestCase):
         self.assertAlmostEqual(erp_nl["eur"], 48.09)
         self.assertAlmostEqual(erp_nl["tunnelEur"], 0.0)
 
+    def test_liefkenshoek_invoice_uses_net_toll_not_telepass_gross(self):
+        """Tunnels zijn exclusief btw. Liefkenshoek wordt 14,55, Blankenburg blijft 9,49."""
+        import openpyxl
+
+        workbook = openpyxl.Workbook()
+        sheet = workbook.active
+        sheet.title = "06-07-2026"
+        sheet.append(["Klant", "Auto", "Rit", "Omschrijving", "", "Km", "Kenteken"])
+        sheet.append(["Van der Werff", "1", "1", "Antwerpen", "", 400, "43-BRT-3"])
+        buffer = BytesIO()
+        workbook.save(buffer)
+        header = (
+            "Trx ID;Trx Date;Truck PlateNr;Trx Country;Distance KM;Total Amt (EUR);"
+            "Billing Status;Entry Terminal;Spec Page;Prod Descr;Trx Amt (EUR);Trx Amt Nett (EUR)"
+        )
+        report = "\n".join(
+            [
+                header,
+                "1;06/07/2026;43-BRT-3;BE;0;17.60;Billed;05600000 - LHT;Liefkenshoektunnel;Toll;17.60;14.55",
+                "2;06/07/2026;43-BRT-3;BE;0;0.04;Billed;Multi Service;Liefkenshoektunnel;VAT Correction;0.04;0",
+                "3;06/07/2026;43-BRT-3;BE;20;5.96;Billed;Flanders Region - A13;Belgian toll roads;Toll;5.96;5.96",
+                "4;06/07/2026;43-BRT-3;NL;0;10.06;Billed;;RIGHT;Blankenburg;Blankenburg;9.49;9.49",
+            ]
+        )
+        slim = "\n".join(
+            [
+                "Trx ID;Trx Date;Truck PlateNr;Trx Country;Distance KM;Total Amt (EUR);"
+                "Billing Status;Entry Terminal;Spec Page;Prod Descr;Trx Amt (EUR)",
+                "9;06/07/2026;43-BRT-3;BE;0;17.60;Billed;05600000 - LHT;Liefkenshoektunnel;Toll;17.60",
+            ]
+        )
+        uploaded = {
+            "Week 28-2026.xlsx": {"data": buffer.getvalue(), "mtime": 1, "kind": "planning"},
+            "report.csv": {"data": report.encode(), "mtime": 2, "kind": "report"},
+        }
+        _meta, by_customer = build_customer_pdf_rows("Week 28-2026", uploaded)
+        rows = by_customer["Van der Werff"]
+        belgium = next(row for row in rows if row["country"] == "België")
+        holland = next(row for row in rows if row["country"] == "Nederland")
+        self.assertAlmostEqual(belgium["tunnelEur"], 14.55)
+        self.assertAlmostEqual(belgium["eur"], 5.96)
+        self.assertAlmostEqual(holland["tunnelEur"], 9.49)
+        self.assertAlmostEqual(holland["eur"], 0.0)
+
+        uploaded["report.csv"] = {"data": slim.encode(), "mtime": 3, "kind": "report"}
+        _meta, by_customer = build_customer_pdf_rows("Week 28-2026", uploaded)
+        self.assertAlmostEqual(by_customer["Van der Werff"][0]["tunnelEur"], 14.55)
+
     def test_local_login_session_is_remembered(self):
         session_id = "test-local-login"
         storage._MEMORY_SESSIONS.pop(session_id, None)
@@ -431,7 +479,7 @@ class PipelineTests(unittest.TestCase):
                     "km": 120.0,
                     "eur": 48.21,
                     "tunnel": "Liefkenshoek",
-                    "tunnelEur": 17.6,
+                    "tunnelEur": 14.55,
                 }
             ],
             {"id": "Week 33-2026", "from": "2026-08-10", "to": "2026-08-15", "date": ""},
@@ -441,7 +489,7 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("België", text)
         self.assertNotIn("Liefkenshoek", text)
         self.assertIn("Tunnel €", text)
-        self.assertIn("17,60", text)
+        self.assertIn("14,55", text)
         self.assertIn("48,21", text)
 
 

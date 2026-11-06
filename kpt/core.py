@@ -213,6 +213,7 @@ def report_row_from_map(row: dict) -> dict | None:
     eur = round(money(pick(row, "Total Amt (EUR)", "Trx Amt (EUR)", "Tol EUR", "Tol")), 2)
     trx_raw = pick(row, "Trx Amt (EUR)")
     trx_eur = round(money(trx_raw), 2) if trx_raw else 0.0
+    nett_raw = pick(row, "Trx Amt Nett (EUR)", "Total Nett Amount (EUR)")
     return {
         "id": pick(row, "Trx ID", "ID"),
         "date": pick(row, "Trx Date", "Datum"),
@@ -222,6 +223,7 @@ def report_row_from_map(row: dict) -> dict | None:
         "km": _correct_french_km(km, eur, country),
         "eur": eur,
         "trxEur": trx_eur,
+        "nettEur": round(money(nett_raw), 2) if nett_raw else None,
         "road": pick(row, "Road Name", "Weg"),
         "entry": pick(row, "Entry Terminal"),
         "exit": pick(row, "Exit Terminal"),
@@ -920,12 +922,36 @@ def _tunnel_label(row: dict) -> str:
     return ""
 
 
+def _excl_belgian_vat(gross: float) -> float:
+    """Telepass zet 21% in het brutobedrag. 17,60 wordt daarmee 14,55."""
+    return round(gross / 1.21 + 1e-8, 2)
+
+
 def _passage_eur(row: dict) -> float:
-    """De tunnelprijs zelf, zonder administratiekosten van de leverancier."""
-    passage = float(row.get("trxEur") or 0)
-    if passage > 0:
-        return passage
-    return float(row.get("eur") or 0)
+    """De tunnelprijs zelf, zonder administratiekosten en zonder btw.
+
+    Elke tunnel gebruikt het nettobedrag. Blankenburg heeft geen btw, dus
+    dat blijft 9,49. Liefkenshoek via Telepass is 17,60 incl. 21% btw;
+    op de factuur hoort 14,55. Gewone tol blijft het brutobedrag uit het rapport.
+    """
+    gross = float(row.get("trxEur") or 0)
+    if gross <= 0:
+        gross = float(row.get("eur") or 0)
+    if not _tunnel_label(row):
+        if gross > 0:
+            return gross
+        return float(row.get("eur") or 0)
+    product = str(row.get("product") or "").lower()
+    if "vat" in product or "btw" in product:
+        return 0.0
+    nett = row.get("nettEur")
+    if nett is not None and float(nett) > 0:
+        return round(float(nett), 2)
+    if gross <= 0:
+        return 0.0
+    if _tunnel_label(row) == "Liefkenshoek":
+        return _excl_belgian_vat(gross)
+    return gross
 
 
 def _split_amount(total: float, weights: list[float]) -> list[float]:

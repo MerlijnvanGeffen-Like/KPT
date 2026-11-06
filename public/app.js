@@ -128,6 +128,7 @@ const SLIM_COLUMNS = [
   ["Distance KM", ["distancekm"]],
   ["Total Amt (EUR)", ["totalamteur", "toleur"]],
   ["Trx Amt (EUR)", ["trxamteur"]],
+  ["Trx Amt Nett (EUR)", ["trxamteurnett", "totalnettamounteur"]],
   ["Billing Status", ["billingstatus"]],
   ["Road Name", ["roadname", "weg"]],
   ["Entry Terminal", ["entryterminal"]],
