@@ -34,6 +34,7 @@ const els = {
   planningFiles: document.getElementById("planningFiles"),
   weekSelect: document.getElementById("weekSelect"),
   zipInvoiceBtn: document.getElementById("zipInvoiceBtn"),
+  unmatchedBtn: document.getElementById("unmatchedBtn"),
   searchInput: document.getElementById("searchInput"),
   summary: document.getElementById("summary"),
   weekCheck: document.getElementById("weekCheck"),
@@ -511,6 +512,9 @@ function renderCompanies() {
 
   els.resultsSection.hidden = weeks.length === 0 && reports.length === 0;
   els.zipInvoiceBtn.disabled = !selectedWeek();
+  const unmatchedEur = Number(weekMeta.unmatchedTollEur || 0);
+  els.unmatchedBtn.hidden = !selectedWeek() || unmatchedEur <= 0;
+  els.unmatchedBtn.textContent = `Niet toegewezen tol (${euro.format(unmatchedEur)})`;
 
   if (!visible.length) {
     els.companyRows.innerHTML = companies.length
@@ -714,6 +718,13 @@ function downloadZip(button) {
   return downloadFile(url, button, name, true);
 }
 
+function downloadUnmatched(button) {
+  const week = selectedWeek();
+  if (!week) return;
+  const url = "/api/unmatched-pdf?week=" + encodeURIComponent(week);
+  return downloadFile(url, button, `Niet toegewezen tol - ${week}.pdf`);
+}
+
 els.authForm.addEventListener("submit", submitAuthentication);
 els.logoutButton.addEventListener("click", logout);
 els.usersButton.addEventListener("click", openUsers);
@@ -749,6 +760,7 @@ enableDropZone(els.planningDropZone, "planning");
 els.weekSelect.addEventListener("change", loadCompanies);
 els.searchInput.addEventListener("input", renderCompanies);
 els.zipInvoiceBtn.addEventListener("click", () => downloadZip(els.zipInvoiceBtn));
+els.unmatchedBtn.addEventListener("click", () => downloadUnmatched(els.unmatchedBtn));
 els.companyRows.addEventListener("click", (event) => {
   const button = event.target.closest("[data-customer]");
   if (button) downloadCompany(button.dataset.customer, button);

@@ -70,6 +70,7 @@ def make_pdf(
     invoice: dict,
     report_name: str,
     country: str = "",
+    unmatched: bool = False,
 ) -> None:
     countries = sorted({row.get("country") for row in rows if row.get("country")})
     country_label = country or ", ".join(countries) or "—"
@@ -117,7 +118,7 @@ def make_pdf(
         rightMargin=16 * mm,
         topMargin=16 * mm,
         bottomMargin=16 * mm,
-        title=f"Toloverzicht {week_id} - {customer}",
+        title=f"{customer} {week_id}" if unmatched else f"Toloverzicht {week_id} - {customer}",
         author="Kuijpers Transport V.O.F.",
     )
 
@@ -137,9 +138,14 @@ def make_pdf(
             colWidths=[95 * mm, 80 * mm],
         ),
         Spacer(1, 7 * mm),
-        Paragraph("Toloverzicht", title),
+        Paragraph(customer if unmatched else "Toloverzicht", title),
         Paragraph(
-            f"<b>Klant:</b> {customer}<br/><b>Land:</b> {country_label}",
+            (
+                "Tol uit het tolrapport waarvoor dat kenteken die dag geen rit in het rittenboek heeft. "
+                f"Deze tol staat op geen enkele klant-PDF.<br/><b>Land:</b> {country_label}"
+            )
+            if unmatched
+            else f"<b>Klant:</b> {customer}<br/><b>Land:</b> {country_label}",
             normal,
         ),
         Spacer(1, 6 * mm),
@@ -149,7 +155,7 @@ def make_pdf(
     headers = [
         Paragraph("Datum", header),
         Paragraph("Kenteken", header),
-        Paragraph("Rit", header),
+        Paragraph("Opmerking" if unmatched else "Rit", header),
         Paragraph("Land", header),
         Paragraph("KM rit<br/><font size='6.5'>planning</font>", header),
         Paragraph("KM tol<br/><font size='6.5'>rapport</font>", header),
@@ -187,7 +193,8 @@ def make_pdf(
     total_km = round(sum(row.get("km") or 0 for row in rows), 1)
     total_eur = round(sum(row.get("eur") or 0 for row in rows), 2)
     total_tunnel = round(sum(float(row.get("tunnelEur") or 0) for row in rows), 2)
-    footer = ["", "", "Totaal", "", number(round(total_plan_km, 1)), number(total_km), euro(total_eur)]
+    plan_total = "—" if unmatched else number(round(total_plan_km, 1))
+    footer = ["", "", "Totaal", "", plan_total, number(total_km), euro(total_eur)]
     if show_tunnel:
         footer.append(euro(total_tunnel) if total_tunnel else "—")
     data.append(footer)
@@ -225,6 +232,12 @@ def make_pdf(
         "<b>Land</b>, <b>KM tol</b> en <b>Tol</b> komen uit het tolrapport. "
         "<b>KM rit</b> is de kilometer van die rit en telt in het totaal één keer."
     )
+    if unmatched:
+        guide = (
+            "Leeswijzer: <b>Land</b>, <b>KM tol</b> en <b>Tol</b> komen uit het tolrapport. "
+            "<b>Opmerking</b> zegt waarom de tol niet aan een rit is gekoppeld. "
+            "Zet de rit in het rittenboek en maak de PDF's opnieuw om deze tol bij een klant te krijgen."
+        )
     if show_tunnel:
         guide += " <b>Tunnel €</b> staat los van Tol."
     story.extend(
@@ -243,7 +256,8 @@ def make_pdf_bytes(
     invoice: dict,
     report_name: str,
     country: str = "",
+    unmatched: bool = False,
 ) -> bytes:
     buffer = io.BytesIO()
-    make_pdf(buffer, customer, rows, invoice, report_name, country=country)
+    make_pdf(buffer, customer, rows, invoice, report_name, country=country, unmatched=unmatched)
     return buffer.getvalue()

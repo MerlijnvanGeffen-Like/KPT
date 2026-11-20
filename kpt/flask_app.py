@@ -393,6 +393,24 @@ def create_app() -> Flask:
         except Exception as exc:
             return json_error(str(exc), 400)
 
+    @app.get("/api/unmatched-pdf")
+    def unmatched_pdf():
+        denied = require_auth()
+        if denied:
+            return denied
+        week = request.args.get("week") or ""
+        try:
+            import maak_pdf_per_klant as pdf
+
+            if not week:
+                weeks = core.list_weeks(uploaded_files())
+                week = weeks[0]["id"] if weeks else ""
+            data = core.build_unmatched_pdf(week, uploaded_files())
+            filename = f"{core.UNMATCHED_LABEL} - {pdf.safe_name(week)}.pdf"
+            return attachment(data, filename, "application/pdf")
+        except Exception as exc:
+            return json_error(str(exc), 400)
+
     @app.get("/api/customer-pdfs.zip")
     def customer_zip():
         denied = require_auth()

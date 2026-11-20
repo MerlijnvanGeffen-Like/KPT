@@ -234,6 +234,7 @@ def report_row_from_map(row: dict) -> dict | None:
         "spec": pick(row, "Spec Page"),
         "product": pick(row, "Prod Descr", "Product"),
         "billing": pick(row, "Billing Status"),
+        "supplId": pick(row, "Suppl Trx ID").strip("'"),
     }
 
 
@@ -598,6 +599,9 @@ def _trx_fingerprint(row: dict) -> str:
             row.get("plate") or "",
             f"{float(row.get('eur') or 0):.2f}",
             f"{float(row.get('km') or 0):.3f}",
+            # Twee korte Duitse deeltrajecten kunnen dezelfde seconde, km en
+            # bedrag hebben; het tolpunt houdt ze uit elkaar.
+            (row.get("entry") or "").strip().upper(),
         ]
     )
 
@@ -667,18 +671,47 @@ def _is_bundle_row(row: dict) -> bool:
     return bool(entry and re.fullmatch(r"[\d\s-]+", entry) and km >= 8)
 
 
+def _suppl_parts(row: dict) -> tuple[str, str] | None:
+    """Telepass DE: Suppl Trx ID is '<rit>-<deel>'. Somregel: '<rit>-<rit>'."""
+    raw = (row.get("supplId") or "").strip().strip("'")
+    head, dash, tail = raw.partition("-")
+    if not dash or not head or not tail:
+        return None
+    return head, tail
+
+
 def collapse_detail_summaries(rows: list[dict]) -> list[dict]:
-    """Duitse tol staat vaak als deeltrajecten én als somregel; tel de som niet dubbel."""
+    """Duitse tol staat als deeltrajecten én als somregel; tel de som niet dubbel.
+
+    De factuur rekent de deeltrajecten per dag. De somregel van een rit loopt
+    vaak over twee dagen (start 13:30, eind 06:56 de volgende dag) en staat op
+    de einddatum, dus die moet weg zodra de deeltrajecten er zijn. De koppeling
+    gaat via Suppl Trx ID, niet via een schatting op km of bedrag.
+    """
     drop: set[int] = set()
     for index, row in enumerate(rows):
         if _is_unbilled_toll(row):
             drop.add(index)
+
+    parts = {index: _suppl_parts(row) for index, row in enumerate(rows)}
+    trips_with_details = {p[0] for p in parts.values() if p and p[0] != p[1]}
+    for index, p in parts.items():
+        if p and p[0] == p[1] and p[0] in trips_with_details:
+            drop.add(index)
+
     groups: dict[tuple[str, str, str], list[int]] = defaultdict(list)
     for index, row in enumerate(rows):
         if index in drop:
             continue
         key = (row.get("date") or "", row.get("plate") or "", _report_country_code(row))
         groups[key].append(index)
+    # Groepen met Suppl Trx ID zijn hierboven exact opgeschoond; de schattingen
+    # hieronder zijn alleen voor rapporten zonder die kolom.
+    groups = {
+        key: indexes
+        for key, indexes in groups.items()
+        if not any(parts[i] for i in indexes)
+    }
     for indexes in groups.values():
         if not _is_germany(rows[indexes[0]]):
             continue
@@ -1083,10 +1116,88 @@ def _assign_plan(iso_date: str, plate: str, index: dict) -> tuple[dict | None, b
     return None, False
 
 
-def build_customer_pdf_rows(
-    week_id: str, uploaded: dict
-) -> tuple[dict, dict[str, list[dict]]]:
-    """Rittenboek is leidend: overzicht per klant in die week. Tol komt uit alle rapporten."""
+UNMATCHED_LABEL = "Niet toegewezen tol"
+
+
+def _new_pdf_item(iso_date: str, plate_raw: str, customer: str, country: str, plan_km: float, ritnr: str, weg: str) -> dict:
+    return {
+        "date": datetime.strptime(iso_date, "%Y-%m-%d").date() if iso_date else None,
+        "plate": plate_raw,
+        "ritten": 0,
+        "km": 0.0,
+        "planKm": plan_km,
+        "eur": 0.0,
+        "billedEur": 0.0,
+        "openEur": 0.0,
+        "tunnelEur": 0.0,
+        "tunnels": [],
+        "customer": customer,
+        "country": country,
+        "ritnr": ritnr,
+        "weg": weg,
+    }
+
+
+def _add_to_pdf_item(item: dict, transaction: dict) -> None:
+    tunnel = _tunnel_label(transaction)
+    item["ritten"] += 1
+    if tunnel:
+        item["tunnelEur"] += _passage_eur(transaction)
+        if tunnel not in item["tunnels"]:
+            item["tunnels"].append(tunnel)
+    else:
+        item["km"] += transaction["km"]
+        item["eur"] += transaction["eur"]
+    if _is_billed(transaction):
+        item["billedEur"] += transaction["eur"]
+    elif _is_dont_bill(transaction):
+        item["openEur"] += transaction["eur"]
+    if "-" in (transaction.get("plateRaw") or ""):
+        item["plate"] = transaction["plateRaw"]
+
+
+def _finish_pdf_items(items) -> list[dict]:
+    out = []
+    for item in items:
+        item["km"] = round(item["km"], 1)
+        item["eur"] = round(item["eur"], 2)
+        item["billedEur"] = round(item["billedEur"], 2)
+        item["openEur"] = round(item["openEur"], 2)
+        item["tunnelEur"] = round(item.get("tunnelEur") or 0, 2)
+        item["tunnel"] = " + ".join(item.get("tunnels") or [])
+        if item["eur"] <= 0 and item["tunnelEur"] <= 0:
+            continue
+        out.append(item)
+    out.sort(key=lambda row: ((row["date"] or date.min), row.get("country") or "", row["plate"]))
+    return out
+
+
+def _unmatched_reason(plate: str, iso_date: str, plan_rows: list[dict]) -> str:
+    """Waarom deze tol bij geen rit hoort, zodat de planner hem kan toewijzen."""
+    days = sorted({row["date"] for row in plan_rows if row["plate"] == plate})
+    if not days:
+        return "Kenteken staat deze week niet in het rittenboek"
+    nice = ", ".join(datetime.strptime(day, "%Y-%m-%d").strftime("%d-%m") for day in days)
+    return f"Geen rit op deze dag (wel op {nice})"
+
+
+def _iso_week_span(week_id: str) -> tuple[str, str]:
+    match = re.search(r"week\s*(\d{1,2})\D+(20\d{2})", week_id or "", re.I)
+    if not match:
+        return "", ""
+    try:
+        monday = date.fromisocalendar(int(match.group(2)), int(match.group(1)), 1)
+    except ValueError:
+        return "", ""
+    return monday.isoformat(), (monday + timedelta(days=6)).isoformat()
+
+
+def _week_pdf_rows(week_id: str, uploaded: dict) -> tuple[dict, dict[str, list[dict]], list[dict]]:
+    """Rittenboek is leidend: overzicht per klant in die week. Tol komt uit alle rapporten.
+
+    Tol in de week waarvoor dat kenteken die dag geen rit heeft, komt apart terug
+    zodat die op een eigen PDF kan (Niet toegewezen tol).
+    """
     _reject_unusable_uploads(uploaded)
     planning = parse_week_files(uploaded)
     if planning.get("error"):
@@ -1099,78 +1210,63 @@ def build_customer_pdf_rows(
     index = _plan_index(all_plan_rows)
     week_from = min(row["date"] for row in plan_rows)
     week_to = max(row["date"] for row in plan_rows)
+    # Niet toegewezen tol: de hele kalenderweek (ma t/m zo), ook dagen zonder rit
+    # in het rittenboek, zodat weekend-tol niet stil wegvalt.
+    open_from, open_to = _iso_week_span(week_id)
+    open_from = min(open_from or week_from, week_from)
+    open_to = max(open_to or week_to, week_to)
     transactions, report_names = parse_all_reports(uploaded)
 
     grouped: dict[tuple[str, str, str, str], dict] = {}
-    matched_keys: set[tuple[str, str]] = set()
-    unmatched_rows = 0
-    unmatched_eur = 0.0
+    unmatched: dict[tuple[str, str, str], dict] = {}
+    plate_labels = {
+        row["plate"]: row["plateRaw"] for row in all_plan_rows if "-" in (row.get("plateRaw") or "")
+    }
 
     for transaction in transactions:
         iso_date = dmy_iso(transaction.get("date") or "")
         plate = transaction["plate"]
-        plan, exact = _assign_plan(iso_date, plate, index)
-        if not plan or plan.get("week") != week_id:
-            if not plan and iso_date and week_from <= iso_date <= week_to:
-                unmatched_rows += 1
-                unmatched_eur += transaction["eur"]
-            continue
-        matched_keys.add((iso_date, plate))
         country = normalize_country(transaction.get("country") or "")
-        tunnel = _tunnel_label(transaction)
+        plan, exact = _assign_plan(iso_date, plate, index)
+        if not plan:
+            if iso_date and open_from <= iso_date <= open_to:
+                key = (iso_date, plate, country)
+                item = unmatched.get(key)
+                if item is None:
+                    item = unmatched[key] = _new_pdf_item(
+                        iso_date,
+                        plate_labels.get(plate) or transaction.get("plateRaw") or plate,
+                        UNMATCHED_LABEL,
+                        country,
+                        0.0,
+                        _unmatched_reason(plate, iso_date, plan_rows),
+                        "",
+                    )
+                _add_to_pdf_item(item, transaction)
+            continue
+        if plan.get("week") != week_id:
+            continue
         customer = plan["customer"]
         key = (iso_date, plate, customer, country)
-        item = grouped.setdefault(
-            key,
-            {
-                "date": datetime.strptime(iso_date, "%Y-%m-%d").date() if iso_date else None,
-                "plate": plan.get("plateRaw") or transaction.get("plateRaw") or plate,
-                "ritten": 0,
-                "km": 0.0,
-                "planKm": round(float(plan.get("km") or 0), 1) if exact else 0.0,
-                "eur": 0.0,
-                "billedEur": 0.0,
-                "openEur": 0.0,
-                "tunnelEur": 0.0,
-                "tunnels": [],
-                "customer": customer,
-                "country": country,
-                "ritnr": plan.get("tripNumber") or "",
-                "weg": plan.get("desc") or "",
-            },
-        )
-        item["ritten"] += 1
-        if tunnel:
-            item["tunnelEur"] += _passage_eur(transaction)
-            if tunnel not in item["tunnels"]:
-                item["tunnels"].append(tunnel)
-        else:
-            item["km"] += transaction["km"]
-            item["eur"] += transaction["eur"]
-        if _is_billed(transaction):
-            item["billedEur"] += transaction["eur"]
-        elif _is_dont_bill(transaction):
-            item["openEur"] += transaction["eur"]
-        if "-" in (transaction.get("plateRaw") or ""):
-            item["plate"] = transaction["plateRaw"]
-
-    billed_items = []
-    for item in grouped.values():
-        item["km"] = round(item["km"], 1)
-        item["eur"] = round(item["eur"], 2)
-        item["billedEur"] = round(item["billedEur"], 2)
-        item["openEur"] = round(item["openEur"], 2)
-        item["tunnelEur"] = round(item.get("tunnelEur") or 0, 2)
-        item["tunnel"] = " + ".join(item.get("tunnels") or [])
-        if item["eur"] <= 0 and item["tunnelEur"] <= 0:
-            continue
-        billed_items.append(item)
+        item = grouped.get(key)
+        if item is None:
+            item = grouped[key] = _new_pdf_item(
+                iso_date,
+                plan.get("plateRaw") or transaction.get("plateRaw") or plate,
+                customer,
+                country,
+                round(float(plan.get("km") or 0), 1) if exact else 0.0,
+                plan.get("tripNumber") or "",
+                plan.get("desc") or "",
+            )
+        _add_to_pdf_item(item, transaction)
 
     by_customer: dict[str, list[dict]] = defaultdict(list)
-    for item in billed_items:
+    for item in _finish_pdf_items(grouped.values()):
         by_customer[item["customer"]].append(item)
-    for rows in by_customer.values():
-        rows.sort(key=lambda row: ((row["date"] or date.min), row.get("country") or "", row["plate"]))
+    unmatched_items = _finish_pdf_items(unmatched.values())
+    unmatched_eur = round(sum(row["eur"] + row["tunnelEur"] for row in unmatched_items), 2)
+    unmatched_rows = sum(row["ritten"] for row in unmatched_items)
 
     meta = {
         "id": week_id,
@@ -1179,10 +1275,33 @@ def build_customer_pdf_rows(
         "reports": report_names,
         "planningTrips": len(plan_rows),
         "unmatchedTollRows": unmatched_rows,
-        "unmatchedTollEur": round(unmatched_eur, 2),
+        "unmatchedTollEur": unmatched_eur,
+        "unmatchedVehicles": len({row["plate"] for row in unmatched_items}),
         "qualityNotes": _quality_notes(unmatched_rows, unmatched_eur, dict(by_customer)),
     }
-    return meta, dict(by_customer)
+    return meta, dict(by_customer), unmatched_items
+
+
+def build_customer_pdf_rows(
+    week_id: str, uploaded: dict
+) -> tuple[dict, dict[str, list[dict]]]:
+    meta, by_customer, _unmatched = _week_pdf_rows(week_id, uploaded)
+    return meta, by_customer
+
+
+def build_unmatched_pdf(week_id: str, uploaded: dict) -> bytes:
+    """Eén PDF met alle tol van die week die bij geen rit in het rittenboek hoort."""
+    import maak_pdf_per_klant as pdf
+
+    meta, _by_customer, rows = _week_pdf_rows(week_id, uploaded)
+    if not rows:
+        raise ValueError("Alle tol van deze week is aan een rit gekoppeld.")
+    source = ", ".join(meta.get("reports") or []) or "rittenboek"
+    return pdf.make_pdf_bytes(UNMATCHED_LABEL, rows, meta, source, unmatched=True)
+
+
+def _nl_amount(value: float) -> str:
+    return f"{value:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
 def _quality_notes(unmatched_rows: int, unmatched_eur: float, by_customer: dict) -> list[dict]:
@@ -1194,7 +1313,7 @@ def _quality_notes(unmatched_rows: int, unmatched_eur: float, by_customer: dict)
                 "level": "warning",
                 "text": (
                     f"{unmatched_rows} tolregels in deze week zitten niet in het rittenboek "
-                    f"(€ {unmatched_eur:,.2f}). Die komen niet op een klant-PDF."
+                    f"(€ {_nl_amount(unmatched_eur)}). Die staan op de aparte PDF '{UNMATCHED_LABEL}'."
                 ),
             }
         )
@@ -1602,9 +1721,14 @@ def build_customer_zip(week_id: str | None, uploaded: dict) -> bytes:
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         for week in weeks:
-            current, by_customer = build_customer_pdf_rows(week["id"], uploaded)
+            current, by_customer, unmatched = _week_pdf_rows(week["id"], uploaded)
             folder = pdf.safe_name(current["id"])
             source = ", ".join(current.get("reports") or []) or "rittenboek"
+            if unmatched:
+                archive.writestr(
+                    f"{folder}/{UNMATCHED_LABEL} - {pdf.safe_name(current['id'])}.pdf",
+                    pdf.make_pdf_bytes(UNMATCHED_LABEL, unmatched, current, source, unmatched=True),
+                )
             for customer, rows in sorted(by_customer.items(), key=lambda item: item[0].lower()):
                 if round(sum(row["eur"] + float(row.get("tunnelEur") or 0) for row in rows), 2) <= 0:
                     continue

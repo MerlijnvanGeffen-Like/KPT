@@ -141,6 +141,52 @@ class PipelineTests(unittest.TestCase):
         self.assertAlmostEqual(erp_nl["eur"], 48.09)
         self.assertAlmostEqual(erp_nl["tunnelEur"], 0.0)
 
+    def test_unmatched_toll_gets_its_own_pdf(self):
+        """Tol zonder rit die dag mag niet verdwijnen: aparte PDF 'Niet toegewezen tol'."""
+        import io
+        import zipfile
+
+        import openpyxl
+
+        from kpt.core import _week_pdf_rows, build_customer_zip, build_unmatched_pdf
+
+        workbook = openpyxl.Workbook()
+        day = workbook.active
+        day.title = "26-10-2026"
+        day.append(["Klant", "Auto", "Rit", "Omschrijving", "", "Km", "Kenteken"])
+        day.append(["ETC", "1", "1", "Rotterdam-Oss", "", 276, "53-BTK-5"])
+        buffer = BytesIO()
+        workbook.save(buffer)
+        report = "\n".join(
+            [
+                "Trx ID;Trx Date;Truck PlateNr;Trx Country;Distance KM;Total Amt (EUR);Billing Status;Entry Terminal",
+                "1;26/10/2026;53-BTK-5;NL;200.0;31.20;Billed;A15",
+                "2;27/10/2026;53BTK5;NL;307.0;47.88;Billed;A16",
+                "3;26/10/2026;38-BNT-1;NL;25.1;3.14;Billed;A2",
+                "4;30/10/2026;99-ZZZ-9;NL;50.0;9.00;Billed;A2",
+                "5;02/11/2026;99-ZZZ-9;NL;50.0;7.00;Billed;A2",
+            ]
+        )
+        uploaded = {
+            "Week 44-2026.xlsx": {"data": buffer.getvalue(), "mtime": 1, "kind": "planning"},
+            "report.csv": {"data": report.encode(), "mtime": 2, "kind": "report"},
+        }
+        meta, by_customer, unmatched = _week_pdf_rows("Week 44-2026", uploaded)
+        self.assertAlmostEqual(sum(row["eur"] for row in by_customer["ETC"]), 31.20)
+        # Hele kalenderweek telt mee, ook 27/10 en 30/10 zonder rittenboekblad; 02/11 niet.
+        self.assertEqual([row["plate"] for row in unmatched], ["38-BNT-1", "53-BTK-5", "99-ZZZ-9"])
+        self.assertAlmostEqual(meta["unmatchedTollEur"], 3.14 + 47.88 + 9.00)
+        self.assertIn("niet in het rittenboek", unmatched[0]["ritnr"])
+        self.assertIn("wel op 26-10", unmatched[1]["ritnr"])
+
+        text = "".join(page.extract_text() for page in PdfReader(BytesIO(build_unmatched_pdf("Week 44-2026", uploaded))).pages)
+        self.assertIn("Niet toegewezen tol", text)
+        self.assertIn("38-BNT-1", text)
+        self.assertIn("3,14", text)
+
+        names = zipfile.ZipFile(io.BytesIO(build_customer_zip("Week 44-2026", uploaded))).namelist()
+        self.assertIn("Week 44-2026/Niet toegewezen tol - Week 44-2026.pdf", names)
+
     def test_liefkenshoek_invoice_uses_net_toll_not_telepass_gross(self):
         """Tunnels zijn exclusief btw. Liefkenshoek wordt 14,55, Blankenburg blijft 9,49."""
         import openpyxl
@@ -284,6 +330,40 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(by_id["at"]["country"], "DE")
         self.assertEqual(by_id["fr"]["country"], "DE")
         self.assertAlmostEqual(sum(row["eur"] for row in kept if row["country"] == "DE"), 12.0 + 80 + 171.85)
+
+    def test_telepass_trip_summary_spanning_two_days_is_not_counted(self):
+        # 42-BXP-8, 27-10-2026: de somregel (start 26-10, eind 27-10) heeft een
+        # tekst als begin-tolpunt en kwam bovenop de deeltrajecten. Factuur: alleen deeltrajecten.
+        day1 = [
+            trx(id=f"d{i}", date="26/10/2026", time=f"14:0{i}:00", entry=f"A4 - Punt {i}",
+                km=10, eur=3.48, supplId=f"500000187204124-15009163{i:02d}")
+            for i in range(3)
+        ]
+        day2 = [
+            trx(id=f"e{i}", date="27/10/2026", time=f"03:1{i}:00", entry=f"A6 - Punt {i}",
+                km=5, eur=1.74, supplId=f"500000187204124-15009164{i:02d}")
+            for i in range(3)
+        ]
+        summary = trx(id="sum", date="27/10/2026", time="06:56:18", entry="APRR - BERSAILLIN",
+                      exit="000294502", km=45, eur=15.66, supplId="500000187204124-500000187204124")
+        lone_summary = trx(id="lone", date="27/10/2026", time="20:00:00", entry="000260460",
+                           km=30, eur=10.44, supplId="500000199999999-500000199999999")
+        kept = collapse_detail_summaries(day1 + day2 + [summary, lone_summary])
+        ids = {row["id"] for row in kept}
+        self.assertNotIn("sum", ids)
+        self.assertIn("lone", ids)  # geen deeltrajecten geüpload: somregel blijft
+        on_27 = [row for row in kept if row["date"] == "27/10/2026"]
+        self.assertAlmostEqual(sum(row["eur"] for row in on_27), 3 * 1.74 + 10.44)
+        self.assertAlmostEqual(sum(row["km"] for row in on_27), 15 + 30)
+
+    def test_same_second_segments_on_different_roads_both_count(self):
+        rows = dedupe_report_rows(
+            [
+                trx(id="p", time="12:00:27", entry="B1 - Plockstrasse", km=0.3, eur=0.1, supplId="5-1"),
+                trx(id="q", time="12:00:27", entry="B1 - Erftstrasse", km=0.3, eur=0.1, supplId="5-2"),
+            ]
+        )
+        self.assertEqual(len(rows), 2)
 
     def test_french_toll_is_billed_to_the_customer(self):
         import openpyxl
