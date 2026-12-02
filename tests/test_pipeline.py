@@ -356,6 +356,39 @@ class PipelineTests(unittest.TestCase):
         self.assertAlmostEqual(sum(row["eur"] for row in on_27), 3 * 1.74 + 10.44)
         self.assertAlmostEqual(sum(row["km"] for row in on_27), 15 + 30)
 
+    def test_trip_summary_dropped_without_suppl_trx_id(self):
+        # BD-248-D, week 47: het website-CSV had geen Suppl Trx ID; de somregel
+        # kwam bovenop de deeltrajecten (702,4 km i.p.v. 452,3 km).
+        day1 = [
+            trx(id=f"a{i}", date="17/11/2026", time=f"22:0{i}:00", entry=f"A7 - Punt {i} - Punt {i + 1}",
+                km=10.0, eur=3.48)
+            for i in range(3)
+        ]
+        day2 = [
+            trx(id=f"b{i}", date="18/11/2026", time=f"05:1{i}:00", entry=f"B6 - Punt {i} - Punt {i + 1}",
+                km=5.0, eur=1.74)
+            for i in range(2)
+        ]
+        summary = trx(id="sum", date="18/11/2026", time="05:30:00", entry="000294502",
+                      exit="000301145", km=40.0, eur=13.92)
+        later = [trx(id="c0", date="18/11/2026", time="09:00:00", entry="A2 - X - Y", km=7.0, eur=2.44)]
+        loose = trx(id="loose", date="18/11/2026", time="12:00:00", entry="Herrentunnel", km=1.0, eur=9.0)
+        kept = collapse_detail_summaries(day1 + day2 + [summary] + later + [loose])
+        ids = {row["id"] for row in kept}
+        self.assertNotIn("sum", ids)
+        self.assertIn("loose", ids)  # sluit niet aan op deeltrajecten: blijft staan
+        self.assertTrue({"a0", "a1", "a2", "b0", "b1", "c0"} <= ids)
+        on_18 = [row for row in kept if row["date"] == "18/11/2026"]
+        self.assertAlmostEqual(sum(row["km"] for row in on_18), 10.0 + 7.0 + 1.0)
+
+    def test_website_csv_keeps_suppl_trx_id_column(self):
+        from pathlib import Path
+
+        script = (Path(__file__).resolve().parent.parent / "public" / "app.js").read_text(encoding="utf-8")
+        start = script.index("const SLIM_COLUMNS")
+        block = script[start:script.index("];", start)]
+        self.assertIn('"Suppl Trx ID"', block)
+
     def test_same_second_segments_on_different_roads_both_count(self):
         rows = dedupe_report_rows(
             [

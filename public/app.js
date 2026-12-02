@@ -129,8 +129,10 @@ const SLIM_COLUMNS = [
   ["Distance KM", ["distancekm"]],
   ["Total Amt (EUR)", ["totalamteur", "toleur"]],
   ["Trx Amt (EUR)", ["trxamteur"]],
-  ["Trx Amt Nett (EUR)", ["trxamteurnett", "totalnettamounteur"]],
+  ["Trx Amt Nett (EUR)", ["trxamtnetteur", "trxamteurnett", "totalnettamounteur"]],
   ["Billing Status", ["billingstatus"]],
+  // Koppelt Duitse deeltrajecten aan hun somregel; zonder deze kolom telt de rit dubbel.
+  ["Suppl Trx ID", ["suppltrxid"]],
   ["Road Name", ["roadname", "weg"]],
   ["Entry Terminal", ["entryterminal"]],
   ["Exit Terminal", ["exitterminal"]],

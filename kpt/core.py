@@ -680,6 +680,64 @@ def _suppl_parts(row: dict) -> tuple[str, str] | None:
     return head, tail
 
 
+_SEGMENT_ENTRY = re.compile(r"^\s*[AB]\s?\d{1,3}\b", re.I)
+
+
+def _is_segment_row(row: dict) -> bool:
+    """Duits deeltraject van Telepass: tolpunt begint met een wegnummer (A6 - ..., B312 - ...)."""
+    return bool(_SEGMENT_ENTRY.match(row.get("entry") or ""))
+
+
+def _drop_chained_summaries(rows: list[dict], drop: set[int], parts: dict) -> set[str]:
+    """Somregels herkennen zonder Suppl Trx ID (bijv. een ingekort CSV).
+
+    Telepass zet de somregel direct na de deeltrajecten van die rit, ook als de rit
+    over middernacht loopt. Tel vanaf de somregel terug over de deeltrajecten van
+    hetzelfde kenteken tot het bedrag bereikt is. Klopt het bedrag op de cent en de
+    km op 0,1 km, dan is het een somregel en valt hij weg. Een losse regel die nergens
+    op aansluit (geen deeltrajecten ervoor) blijft gewoon staan.
+    Geeft de kentekens terug waarvoor deeltrajecten bestaan.
+    """
+    by_plate: dict[str, list[int]] = defaultdict(list)
+    for index, row in enumerate(rows):
+        if index in drop or parts.get(index) or not _is_germany(row):
+            continue
+        by_plate[row.get("plate") or ""].append(index)
+
+    plates_with_segments: set[str] = set()
+    for plate, indexes in by_plate.items():
+        if not any(_is_segment_row(rows[i]) for i in indexes):
+            continue
+        plates_with_segments.add(plate)
+        ordered = sorted(
+            indexes,
+            key=lambda i: (dmy_iso(rows[i].get("date") or ""), rows[i].get("time") or "", rows[i].get("id") or ""),
+        )
+        consumed: set[int] = set()
+        for position, i in enumerate(ordered):
+            if _is_segment_row(rows[i]):
+                continue
+            target_eur = float(rows[i].get("eur") or 0)
+            target_km = float(rows[i].get("km") or 0)
+            if target_eur <= 0:
+                continue
+            acc_eur = 0.0
+            acc_km = 0.0
+            taken: list[int] = []
+            for j in reversed(ordered[:position]):
+                if j in consumed or not _is_segment_row(rows[j]):
+                    continue
+                acc_eur += float(rows[j].get("eur") or 0)
+                acc_km += float(rows[j].get("km") or 0)
+                taken.append(j)
+                if acc_eur >= target_eur - 0.005:
+                    break
+            if taken and abs(acc_eur - target_eur) <= 0.011 and abs(acc_km - target_km) <= 0.15:
+                drop.add(i)
+                consumed.update(taken)
+    return plates_with_segments
+
+
 def collapse_detail_summaries(rows: list[dict]) -> list[dict]:
     """Duitse tol staat als deeltrajecten én als somregel; tel de som niet dubbel.
 
@@ -698,6 +756,7 @@ def collapse_detail_summaries(rows: list[dict]) -> list[dict]:
     for index, p in parts.items():
         if p and p[0] == p[1] and p[0] in trips_with_details:
             drop.add(index)
+    segment_plates = _drop_chained_summaries(rows, drop, parts)
 
     groups: dict[tuple[str, str, str], list[int]] = defaultdict(list)
     for index, row in enumerate(rows):
@@ -705,12 +764,13 @@ def collapse_detail_summaries(rows: list[dict]) -> list[dict]:
             continue
         key = (row.get("date") or "", row.get("plate") or "", _report_country_code(row))
         groups[key].append(index)
-    # Groepen met Suppl Trx ID zijn hierboven exact opgeschoond; de schattingen
-    # hieronder zijn alleen voor rapporten zonder die kolom.
+    # Groepen met Suppl Trx ID of Telepass-deeltrajecten zijn hierboven exact
+    # opgeschoond; de schattingen hieronder zijn alleen voor andere rapporten.
     groups = {
         key: indexes
         for key, indexes in groups.items()
         if not any(parts[i] for i in indexes)
+        and not (key[2] == "DE" and key[1] in segment_plates)
     }
     for indexes in groups.values():
         if not _is_germany(rows[indexes[0]]):
