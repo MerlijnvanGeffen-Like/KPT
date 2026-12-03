@@ -506,7 +506,7 @@ function renderCompanies() {
   const notes = (weekMeta.qualityNotes || []).filter((note) => note.text);
   if (notes.length) {
     els.weekCheck.hidden = false;
-    els.weekCheck.innerHTML = `<ul>${notes.map((note) => `<li>${escapeHtml(note.text)}</li>`).join("")}</ul>`;
+    els.weekCheck.innerHTML = `<ul>${notes.map((note) => `<li class="note-${escapeAttr(note.level || "info")}">${escapeHtml(note.text)}</li>`).join("")}</ul>`;
   } else {
     els.weekCheck.hidden = true;
     els.weekCheck.innerHTML = "";
@@ -526,7 +526,9 @@ function renderCompanies() {
   }
 
   els.companyRows.innerHTML = visible.map((item) => `<tr>
-      <td><strong>${escapeHtml(item.customer)}</strong></td>
+      <td><strong>${escapeHtml(item.customer)}</strong>${item.kmWarnings
+        ? `<span class="km-warning" title="Meer tolkilometers dan gereden">Controleren</span>`
+        : ""}</td>
       <td>${escapeHtml(item.country || "—")}</td>
       <td class="number">${euro.format(item.eur)}</td>
       <td class="download-cell">

@@ -1327,6 +1327,7 @@ def _week_pdf_rows(week_id: str, uploaded: dict) -> tuple[dict, dict[str, list[d
     unmatched_items = _finish_pdf_items(unmatched.values())
     unmatched_eur = round(sum(row["eur"] + row["tunnelEur"] for row in unmatched_items), 2)
     unmatched_rows = sum(row["ritten"] for row in unmatched_items)
+    km_checks = _toll_km_over_trip_km(by_customer)
 
     meta = {
         "id": week_id,
@@ -1337,7 +1338,8 @@ def _week_pdf_rows(week_id: str, uploaded: dict) -> tuple[dict, dict[str, list[d
         "unmatchedTollRows": unmatched_rows,
         "unmatchedTollEur": unmatched_eur,
         "unmatchedVehicles": len({row["plate"] for row in unmatched_items}),
-        "qualityNotes": _quality_notes(unmatched_rows, unmatched_eur, dict(by_customer)),
+        "kmChecks": km_checks,
+        "qualityNotes": _quality_notes(unmatched_rows, unmatched_eur, dict(by_customer), km_checks),
     }
     return meta, dict(by_customer), unmatched_items
 
@@ -1364,9 +1366,69 @@ def _nl_amount(value: float) -> str:
     return f"{value:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
-def _quality_notes(unmatched_rows: int, unmatched_eur: float, by_customer: dict) -> list[dict]:
+# Meer tolkilometers dan de rit lang is kan niet. Kleine marge voor afronding.
+TOLL_KM_MARGIN = 1.0
+
+
+def _toll_km_over_trip_km(by_customer: dict[str, list[dict]]) -> list[dict]:
+    """Elke dag + kenteken waar de tol-km (alle landen samen) hoger is dan de rit-km.
+
+    Dat wijst altijd op een rekenfout of een dubbele tolregel, nooit op echte tol.
+    De regels krijgen kmCheck=True zodat de website de klant kan markeren.
+    """
+    days: dict[tuple, dict] = {}
+    for customer, rows in by_customer.items():
+        for row in rows:
+            key = (row.get("date"), row.get("plate"))
+            day = days.setdefault(
+                key,
+                {"date": row.get("date"), "plate": row.get("plate"), "customer": customer,
+                 "planKm": float(row.get("planKm") or 0), "tollKm": 0.0, "rows": []},
+            )
+            day["tollKm"] += float(row.get("km") or 0)
+            day["planKm"] = max(day["planKm"], float(row.get("planKm") or 0))
+            day["rows"].append(row)
+    checks = []
+    for day in days.values():
+        if day["planKm"] <= 0 or day["tollKm"] <= day["planKm"] + TOLL_KM_MARGIN:
+            continue
+        for row in day["rows"]:
+            row["kmCheck"] = True
+        checks.append(
+            {
+                "date": day["date"].isoformat() if day["date"] else "",
+                "plate": day["plate"],
+                "customer": day["customer"],
+                "tollKm": round(day["tollKm"], 1),
+                "planKm": round(day["planKm"], 1),
+            }
+        )
+    checks.sort(key=lambda item: (item["date"], item["plate"]))
+    return checks
+
+
+def _quality_notes(
+    unmatched_rows: int, unmatched_eur: float, by_customer: dict, km_checks: list[dict] | None = None
+) -> list[dict]:
     """Controles voor de operator bij elke nieuwe week; niet op de klant-PDF."""
     notes = []
+    if km_checks:
+        listed = "; ".join(
+            f"{datetime.strptime(item['date'], '%Y-%m-%d').strftime('%d-%m-%Y')} {item['plate']} "
+            f"({item['customer']}): {_nl_amount(item['tollKm'])[:-1]} km tol, "
+            f"{_nl_amount(item['planKm'])[:-1]} km gereden"
+            for item in km_checks[:10]
+        )
+        more = f" en nog {len(km_checks) - 10}" if len(km_checks) > 10 else ""
+        notes.append(
+            {
+                "level": "error",
+                "text": (
+                    f"Controleer voor verzenden: {len(km_checks)} rit(ten) met meer tolkilometers dan gereden. "
+                    f"Dat kan niet en wijst op een fout in het tolrapport of de berekening. {listed}{more}."
+                ),
+            }
+        )
     if unmatched_eur > 1:
         notes.append(
             {
@@ -1691,8 +1753,10 @@ def list_pdf_customers(week_id: str, uploaded: dict) -> dict:
                 "trips": 0,
                 "km": 0.0,
                 "eur": 0.0,
+                "kmWarnings": set(),
             },
         )
+        item["kmWarnings"].update((row.get("date"), row.get("plate")) for row in rows if row.get("kmCheck"))
         if len(customer) > len(item["customer"]):
             item["customer"] = customer
         item["countries"].update(row["country"] for row in rows if row.get("country"))
@@ -1712,6 +1776,7 @@ def list_pdf_customers(week_id: str, uploaded: dict) -> dict:
                 "trips": item["trips"],
                 "km": round(item["km"], 1),
                 "eur": round(item["eur"], 2),
+                "kmWarnings": len(item["kmWarnings"]),
             }
         )
     return {

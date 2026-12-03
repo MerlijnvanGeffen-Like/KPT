@@ -223,6 +223,18 @@ label input[type="text"], label input[type="password"] { display: block; width: 
 
 .week-check ul { margin: 0; padding-left: 18px; }
 .week-check li + li { margin-top: 4px; }
+.week-check li.note-error { color: #b91c1c; font-weight: 650; }
+.km-warning {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  color: #fff;
+  background: #b91c1c;
+  font-size: 11px;
+  font-weight: 650;
+  vertical-align: middle;
+}
 
 .table-wrap { overflow: auto; border-top: 1px solid var(--line); }
 

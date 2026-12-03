@@ -381,6 +381,46 @@ class PipelineTests(unittest.TestCase):
         on_18 = [row for row in kept if row["date"] == "18/11/2026"]
         self.assertAlmostEqual(sum(row["km"] for row in on_18), 10.0 + 7.0 + 1.0)
 
+    def test_more_toll_km_than_trip_km_is_flagged(self):
+        """Tol-km boven de rit-km kan niet: de week krijgt een rode melding, de klant 'Controleren'."""
+        import openpyxl
+
+        from kpt.core import _week_pdf_rows
+
+        workbook = openpyxl.Workbook()
+        day = workbook.active
+        day.title = "18-11-2026"
+        day.append(["Klant", "Auto", "Rit", "Omschrijving", "", "Km", "Kenteken"])
+        day.append(["Vos", "1", "1", "Hildesheim-Stendal", "", 480, "BD-248-D"])
+        day.append(["Vos", "2", "2", "Essen-Datteln-Venlo-Zaltb.", "", 438, "77-BLK-2"])
+        buffer = BytesIO()
+        workbook.save(buffer)
+        report = "\n".join(
+            [
+                "Trx ID;Trx Date;Trx Time;Truck PlateNr;Trx Country;Distance KM;Total Amt (EUR);Billing Status;Entry Terminal",
+                "1;18/11/2026;08:00:00;BD-248-D;DE;452.3;157.26;Billed;A7 - Hildesheim - Hannover",
+                "2;18/11/2026;09:00:00;BD-248-D;NL;250.1;39.00;Billed;A1",
+                "3;18/11/2026;10:00:00;77-BLK-2;DE;214.3;74.48;Billed;A3 - Essen - Datteln",
+                "4;18/11/2026;11:00:00;77-BLK-2;NL;198.1;30.89;Billed;A73",
+            ]
+        )
+        uploaded = {
+            "Week 47-2026.xlsx": {"data": buffer.getvalue(), "mtime": 1, "kind": "planning"},
+            "report.csv": {"data": report.encode(), "mtime": 2, "kind": "report"},
+        }
+        meta, by_customer, _ = _week_pdf_rows("Week 47-2026", uploaded)
+        self.assertEqual(
+            meta["kmChecks"],
+            [{"date": "2026-11-18", "plate": "BD-248-D", "customer": "Vos", "tollKm": 702.4, "planKm": 480.0}],
+        )
+        error = [note for note in meta["qualityNotes"] if note["level"] == "error"]
+        self.assertEqual(len(error), 1)
+        self.assertIn("18-11-2026 BD-248-D (Vos): 702,4 km tol, 480,0 km gereden", error[0]["text"])
+        flagged = {row["plate"] for row in by_customer["Vos"] if row.get("kmCheck")}
+        self.assertEqual(flagged, {"BD-248-D"})  # 77-BLK-2: 412,4 km tol < 438 km
+        vos = list_pdf_customers("Week 47-2026", uploaded)["customers"][0]
+        self.assertEqual(vos["kmWarnings"], 1)
+
     def test_website_csv_keeps_suppl_trx_id_column(self):
         from pathlib import Path
 
