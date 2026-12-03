@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import re
+from xml.sax.saxutils import escape
 from pathlib import Path
 
 from reportlab.lib import colors
@@ -132,20 +133,24 @@ def make_pdf(
                         "<br/>Huygensweg 18<br/>5466 AN Veghel",
                         normal,
                     ),
-                    Paragraph(f"<b>{inv_label}</b><br/>{invoice.get('date') or ''}<br/>{period}", right),
+                    Paragraph(
+                        f"<b>{escape(str(inv_label))}</b><br/>{escape(str(invoice.get('date') or ''))}<br/>{escape(period)}",
+                        right,
+                    ),
                 ]
             ],
             colWidths=[95 * mm, 80 * mm],
         ),
         Spacer(1, 7 * mm),
-        Paragraph(customer if unmatched else "Toloverzicht", title),
+        Paragraph(escape(customer) if unmatched else "Toloverzicht", title),
         Paragraph(
             (
                 "Tol uit het tolrapport waarvoor dat kenteken die dag geen rit in het rittenboek heeft. "
-                f"Deze tol staat op geen enkele klant-PDF.<br/><b>Land:</b> {country_label}"
+                f"Deze tol staat op geen enkele klant-PDF.<br/><b>Land:</b> {escape(country_label)}"
             )
             if unmatched
-            else f"<b>Klant:</b> {customer}<br/><b>Land:</b> {country_label}",
+            # Klantnamen als "U&B" mogen geen opmaakcode worden (werd "U&B;").
+            else f"<b>Klant:</b> {escape(customer)}<br/><b>Land:</b> {escape(country_label)}",
             normal,
         ),
         Spacer(1, 6 * mm),
@@ -179,7 +184,7 @@ def make_pdf(
         line = [
             row["date"].strftime("%d-%m-%Y") if row.get("date") else "",
             row.get("plate") or "",
-            Paragraph((row.get("ritnr") or "—").replace(" / ", "<br/>"), table_text),
+            Paragraph(escape(row.get("ritnr") or "—").replace(" / ", "<br/>"), table_text),
             row.get("country") or "—",
             number(plan_km) if plan_km else "—",
             km_tol,

@@ -421,6 +421,25 @@ class PipelineTests(unittest.TestCase):
         vos = list_pdf_customers("Week 47-2026", uploaded)["customers"][0]
         self.assertEqual(vos["kmWarnings"], 1)
 
+    def test_customer_name_with_ampersand_is_printed_as_is(self):
+        # Week 47: "Klant: U&B;" stond op de PDF; de & werd als opmaakcode gelezen.
+        rows = [
+            {
+                "date": date(2026, 11, 19),
+                "plate": "BB-318-Z",
+                "ritnr": "153058 / G&L <retour>",
+                "country": "Nederland",
+                "planKm": 262.0,
+                "km": 241.2,
+                "eur": 37.62,
+            }
+        ]
+        meta = {"id": "Week 47-2026", "from": "2026-11-16", "to": "2026-11-21"}
+        text = PdfReader(BytesIO(make_pdf_bytes("U&B", rows, meta, "test"))).pages[0].extract_text()
+        self.assertIn("Klant: U&B\n", text + "\n")
+        self.assertNotIn("U&B;", text)
+        self.assertIn("G&L <retour>", text)
+
     def test_website_csv_keeps_suppl_trx_id_column(self):
         from pathlib import Path
 
