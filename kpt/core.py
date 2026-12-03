@@ -464,7 +464,9 @@ def _sheet_date(title: str, header_cell: str) -> str | None:
         return None
 
 
-def parse_week_sheet(name: str, sheet_rows: list[list[str]], trips: list, week: str) -> None:
+def parse_week_sheet(
+    name: str, sheet_rows: list[list[str]], trips: list, week: str, missing: list | None = None
+) -> None:
     header = sheet_rows[0][3] if sheet_rows and len(sheet_rows[0]) > 3 else ""
     date_val = _sheet_date(name, header)
     last_customer = ""
@@ -486,6 +488,12 @@ def parse_week_sheet(name: str, sheet_rows: list[list[str]], trips: list, week: 
             customer = last_customer
         plate = normalize_plate(plate_raw)
         customer = canon_customer(customer)
+        if not plate and customer and date_val and km > 0 and (trip_number or desc) and missing is not None:
+            # Rit met km maar zonder kenteken (leeg of "-"): telt nergens mee, dus melden.
+            missing.append(
+                {"week": week, "date": date_val, "customer": customer, "km": km,
+                 "tripNumber": trip_number, "desc": desc}
+            )
         if not plate or not customer or not date_val:
             continue
         if customer.lower().startswith("loos") and not trip_number:
@@ -507,6 +515,7 @@ def parse_week_sheet(name: str, sheet_rows: list[list[str]], trips: list, week: 
 def parse_week_files(uploaded: dict) -> dict:
     files = []
     trips = []
+    missing: list[dict] = []
     sources = sorted(
         (
             (Path(name), item["data"])
@@ -520,7 +529,7 @@ def parse_week_files(uploaded: dict) -> dict:
         week = week_label(path.name)
         try:
             for sheet_name, rows in iter_excel_sheets(path, data):
-                parse_week_sheet(sheet_name, rows, trips, week)
+                parse_week_sheet(sheet_name, rows, trips, week, missing)
         except Exception as exc:
             return {"error": f"{path.name}: {exc}", "files": files, "rows": []}
 
@@ -584,7 +593,9 @@ def parse_week_files(uploaded: dict) -> dict:
             }
         )
     rows.sort(key=lambda r: (r["week"], r["date"], r["plate"]))
-    return {"files": files, "rows": rows}
+    unique_missing = list({tuple(sorted(item.items())): item for item in missing}.values())
+    unique_missing.sort(key=lambda item: (item["week"], item["date"], item["customer"]))
+    return {"files": files, "rows": rows, "missingPlates": unique_missing}
 
 
 def _trx_id_key(row: dict) -> str:
@@ -1327,7 +1338,8 @@ def _week_pdf_rows(week_id: str, uploaded: dict) -> tuple[dict, dict[str, list[d
     unmatched_items = _finish_pdf_items(unmatched.values())
     unmatched_eur = round(sum(row["eur"] + row["tunnelEur"] for row in unmatched_items), 2)
     unmatched_rows = sum(row["ritten"] for row in unmatched_items)
-    km_checks, km_spillover = _toll_km_over_trip_km(by_customer)
+    missing_plates = [item for item in planning.get("missingPlates") or [] if item["week"] == week_id]
+    km_checks = _toll_km_over_trip_km(by_customer, missing_plates)
 
     meta = {
         "id": week_id,
@@ -1339,9 +1351,9 @@ def _week_pdf_rows(week_id: str, uploaded: dict) -> tuple[dict, dict[str, list[d
         "unmatchedTollEur": unmatched_eur,
         "unmatchedVehicles": len({row["plate"] for row in unmatched_items}),
         "kmChecks": km_checks,
-        "kmSpillover": km_spillover,
+        "missingPlates": missing_plates,
         "qualityNotes": _quality_notes(
-            unmatched_rows, unmatched_eur, dict(by_customer), km_checks, km_spillover
+            unmatched_rows, unmatched_eur, dict(by_customer), km_checks, missing_plates
         ),
     }
     return meta, dict(by_customer), unmatched_items
@@ -1373,12 +1385,13 @@ def _nl_amount(value: float) -> str:
 TOLL_KM_MARGIN = 1.0
 
 
-def _toll_km_over_trip_km(by_customer: dict[str, list[dict]]) -> tuple[list[dict], list[dict]]:
+def _toll_km_over_trip_km(by_customer: dict[str, list[dict]], missing_plates: list[dict] | None = None) -> list[dict]:
     """Elke dag + kenteken waar de tol-km (alle landen samen) hoger is dan de rit-km.
 
-    Klopt het samen met de dag ervoor of erna (zelfde wagen en klant), dan loopt de
-    rit over de dag heen: dat is uitleg, geen fout. Anders wijst het op een rekenfout
-    of dubbele tolregel; die regels krijgen kmCheck=True voor het label op de website.
+    Dat wijst op een fout: een dubbele tolregel, of een rit in het rittenboek zonder
+    kenteken (die km tellen dan niet mee). Staat er die dag een rit van dezelfde klant
+    zonder kenteken, dan wordt die als vermoedelijke oorzaak genoemd.
+    De regels krijgen kmCheck=True voor het label 'Controleren' op de website.
     """
     days: dict[tuple, dict] = {}
     for customer, rows in by_customer.items():
@@ -1393,49 +1406,27 @@ def _toll_km_over_trip_km(by_customer: dict[str, list[dict]]) -> tuple[list[dict
             day["planKm"] = max(day["planKm"], float(row.get("planKm") or 0))
             day["rows"].append(row)
     checks = []
-    spillover = []
     for day in days.values():
         if day["planKm"] <= 0 or day["tollKm"] <= day["planKm"] + TOLL_KM_MARGIN:
             continue
-        item = {
-            "date": day["date"].isoformat() if day["date"] else "",
-            "plate": day["plate"],
-            "customer": day["customer"],
-            "tollKm": round(day["tollKm"], 1),
-            "planKm": round(day["planKm"], 1),
-        }
-        partner = _spillover_partner(day, days)
-        if partner:
-            # Rit loopt over de dag heen (bijv. 's avonds al aanrijden voor de rit van
-            # morgen). Over beide dagen samen klopt het: geen fout, wel uitleg.
-            item.update(
-                {
-                    "otherDate": partner["date"].isoformat(),
-                    "bothTollKm": round(day["tollKm"] + partner["tollKm"], 1),
-                    "bothPlanKm": round(day["planKm"] + partner["planKm"], 1),
-                }
-            )
-            spillover.append(item)
-            continue
         for row in day["rows"]:
             row["kmCheck"] = True
-        checks.append(item)
+        iso = day["date"].isoformat() if day["date"] else ""
+        checks.append(
+            {
+                "date": iso,
+                "plate": day["plate"],
+                "customer": day["customer"],
+                "tollKm": round(day["tollKm"], 1),
+                "planKm": round(day["planKm"], 1),
+                "noPlateTrips": [
+                    item for item in (missing_plates or [])
+                    if item["date"] == iso and item["customer"] == day["customer"]
+                ],
+            }
+        )
     checks.sort(key=lambda item: (item["date"], item["plate"]))
-    spillover.sort(key=lambda item: (item["date"], item["plate"]))
-    return checks, spillover
-
-
-def _spillover_partner(day: dict, days: dict[tuple, dict]) -> dict | None:
-    """Dag ervoor of erna, zelfde wagen en klant, waarmee de km samen wel kloppen."""
-    if not day["date"]:
-        return None
-    for offset in (1, -1):
-        other = days.get((day["date"] + timedelta(days=offset), day["plate"]))
-        if not other or other["customer"] != day["customer"] or other["planKm"] <= 0:
-            continue
-        if day["tollKm"] + other["tollKm"] <= day["planKm"] + other["planKm"] + TOLL_KM_MARGIN:
-            return other
-    return None
+    return checks
 
 
 def _nl_day(iso: str) -> str:
@@ -1451,37 +1442,46 @@ def _quality_notes(
     unmatched_eur: float,
     by_customer: dict,
     km_checks: list[dict] | None = None,
-    km_spillover: list[dict] | None = None,
+    missing_plates: list[dict] | None = None,
 ) -> list[dict]:
     """Controles voor de operator bij elke nieuwe week; niet op de klant-PDF."""
     notes = []
-    for item in km_spillover or []:
+    if missing_plates:
+        listed = "; ".join(
+            f"{_nl_day(item['date'])} {item['customer']} rit {item['tripNumber'] or '-'} "
+            f"'{item['desc']}' ({_nl_km(item['km'])} km)"
+            for item in missing_plates[:10]
+        )
+        more = f" en nog {len(missing_plates) - 10}" if len(missing_plates) > 10 else ""
         notes.append(
             {
-                "level": "info",
+                "level": "error",
                 "text": (
-                    f"In orde: {item['plate']} ({item['customer']}) heeft op {_nl_day(item['date'])} "
-                    f"{_nl_km(item['tollKm'])} km tol bij een rit van {_nl_km(item['planKm'])} km. "
-                    f"Een deel hoort bij de rit van {_nl_day(item['otherDate'])} (bijv. 's avonds al aanrijden). "
-                    f"Beide dagen samen: {_nl_km(item['bothTollKm'])} km tol, "
-                    f"{_nl_km(item['bothPlanKm'])} km gereden. Bedrag klopt, geen actie nodig."
+                    f"Rittenboek: {len(missing_plates)} rit(ten) zonder kenteken. Die km en tol tellen niet mee; "
+                    f"vul het kenteken in en upload opnieuw. {listed}{more}."
                 ),
             }
         )
     if km_checks:
-        listed = "; ".join(
-            f"{datetime.strptime(item['date'], '%Y-%m-%d').strftime('%d-%m-%Y')} {item['plate']} "
-            f"({item['customer']}): {_nl_amount(item['tollKm'])[:-1]} km tol, "
-            f"{_nl_amount(item['planKm'])[:-1]} km gereden"
-            for item in km_checks[:10]
-        )
+        def describe(item: dict) -> str:
+            text = (
+                f"{_nl_day(item['date'])} {item['plate']} ({item['customer']}): "
+                f"{_nl_km(item['tollKm'])} km tol, {_nl_km(item['planKm'])} km gereden"
+            )
+            hints = item.get("noPlateTrips") or []
+            if hints:
+                trips = ", ".join(f"rit {hint['tripNumber'] or '-'} '{hint['desc']}' ({_nl_km(hint['km'])} km)" for hint in hints)
+                text += f" - waarschijnlijk hoort {trips} zonder kenteken bij deze wagen"
+            return text
+
+        listed = "; ".join(describe(item) for item in km_checks[:10])
         more = f" en nog {len(km_checks) - 10}" if len(km_checks) > 10 else ""
         notes.append(
             {
                 "level": "error",
                 "text": (
                     f"Controleer voor verzenden: {len(km_checks)} rit(ten) met meer tolkilometers dan gereden. "
-                    f"Dat kan niet en wijst op een fout in het tolrapport of de berekening. {listed}{more}."
+                    f"Dat kan niet en wijst op een fout in het tolrapport of het rittenboek. {listed}{more}."
                 ),
             }
         )
