@@ -1327,7 +1327,7 @@ def _week_pdf_rows(week_id: str, uploaded: dict) -> tuple[dict, dict[str, list[d
     unmatched_items = _finish_pdf_items(unmatched.values())
     unmatched_eur = round(sum(row["eur"] + row["tunnelEur"] for row in unmatched_items), 2)
     unmatched_rows = sum(row["ritten"] for row in unmatched_items)
-    km_checks = _toll_km_over_trip_km(by_customer)
+    km_checks, km_spillover = _toll_km_over_trip_km(by_customer)
 
     meta = {
         "id": week_id,
@@ -1339,7 +1339,10 @@ def _week_pdf_rows(week_id: str, uploaded: dict) -> tuple[dict, dict[str, list[d
         "unmatchedTollEur": unmatched_eur,
         "unmatchedVehicles": len({row["plate"] for row in unmatched_items}),
         "kmChecks": km_checks,
-        "qualityNotes": _quality_notes(unmatched_rows, unmatched_eur, dict(by_customer), km_checks),
+        "kmSpillover": km_spillover,
+        "qualityNotes": _quality_notes(
+            unmatched_rows, unmatched_eur, dict(by_customer), km_checks, km_spillover
+        ),
     }
     return meta, dict(by_customer), unmatched_items
 
@@ -1370,11 +1373,12 @@ def _nl_amount(value: float) -> str:
 TOLL_KM_MARGIN = 1.0
 
 
-def _toll_km_over_trip_km(by_customer: dict[str, list[dict]]) -> list[dict]:
+def _toll_km_over_trip_km(by_customer: dict[str, list[dict]]) -> tuple[list[dict], list[dict]]:
     """Elke dag + kenteken waar de tol-km (alle landen samen) hoger is dan de rit-km.
 
-    Dat wijst altijd op een rekenfout of een dubbele tolregel, nooit op echte tol.
-    De regels krijgen kmCheck=True zodat de website de klant kan markeren.
+    Klopt het samen met de dag ervoor of erna (zelfde wagen en klant), dan loopt de
+    rit over de dag heen: dat is uitleg, geen fout. Anders wijst het op een rekenfout
+    of dubbele tolregel; die regels krijgen kmCheck=True voor het label op de website.
     """
     days: dict[tuple, dict] = {}
     for customer, rows in by_customer.items():
@@ -1389,29 +1393,81 @@ def _toll_km_over_trip_km(by_customer: dict[str, list[dict]]) -> list[dict]:
             day["planKm"] = max(day["planKm"], float(row.get("planKm") or 0))
             day["rows"].append(row)
     checks = []
+    spillover = []
     for day in days.values():
         if day["planKm"] <= 0 or day["tollKm"] <= day["planKm"] + TOLL_KM_MARGIN:
             continue
+        item = {
+            "date": day["date"].isoformat() if day["date"] else "",
+            "plate": day["plate"],
+            "customer": day["customer"],
+            "tollKm": round(day["tollKm"], 1),
+            "planKm": round(day["planKm"], 1),
+        }
+        partner = _spillover_partner(day, days)
+        if partner:
+            # Rit loopt over de dag heen (bijv. 's avonds al aanrijden voor de rit van
+            # morgen). Over beide dagen samen klopt het: geen fout, wel uitleg.
+            item.update(
+                {
+                    "otherDate": partner["date"].isoformat(),
+                    "bothTollKm": round(day["tollKm"] + partner["tollKm"], 1),
+                    "bothPlanKm": round(day["planKm"] + partner["planKm"], 1),
+                }
+            )
+            spillover.append(item)
+            continue
         for row in day["rows"]:
             row["kmCheck"] = True
-        checks.append(
-            {
-                "date": day["date"].isoformat() if day["date"] else "",
-                "plate": day["plate"],
-                "customer": day["customer"],
-                "tollKm": round(day["tollKm"], 1),
-                "planKm": round(day["planKm"], 1),
-            }
-        )
+        checks.append(item)
     checks.sort(key=lambda item: (item["date"], item["plate"]))
-    return checks
+    spillover.sort(key=lambda item: (item["date"], item["plate"]))
+    return checks, spillover
+
+
+def _spillover_partner(day: dict, days: dict[tuple, dict]) -> dict | None:
+    """Dag ervoor of erna, zelfde wagen en klant, waarmee de km samen wel kloppen."""
+    if not day["date"]:
+        return None
+    for offset in (1, -1):
+        other = days.get((day["date"] + timedelta(days=offset), day["plate"]))
+        if not other or other["customer"] != day["customer"] or other["planKm"] <= 0:
+            continue
+        if day["tollKm"] + other["tollKm"] <= day["planKm"] + other["planKm"] + TOLL_KM_MARGIN:
+            return other
+    return None
+
+
+def _nl_day(iso: str) -> str:
+    return datetime.strptime(iso, "%Y-%m-%d").strftime("%d-%m-%Y")
+
+
+def _nl_km(value: float) -> str:
+    return _nl_amount(value)[:-1]
 
 
 def _quality_notes(
-    unmatched_rows: int, unmatched_eur: float, by_customer: dict, km_checks: list[dict] | None = None
+    unmatched_rows: int,
+    unmatched_eur: float,
+    by_customer: dict,
+    km_checks: list[dict] | None = None,
+    km_spillover: list[dict] | None = None,
 ) -> list[dict]:
     """Controles voor de operator bij elke nieuwe week; niet op de klant-PDF."""
     notes = []
+    for item in km_spillover or []:
+        notes.append(
+            {
+                "level": "info",
+                "text": (
+                    f"In orde: {item['plate']} ({item['customer']}) heeft op {_nl_day(item['date'])} "
+                    f"{_nl_km(item['tollKm'])} km tol bij een rit van {_nl_km(item['planKm'])} km. "
+                    f"Een deel hoort bij de rit van {_nl_day(item['otherDate'])} (bijv. 's avonds al aanrijden). "
+                    f"Beide dagen samen: {_nl_km(item['bothTollKm'])} km tol, "
+                    f"{_nl_km(item['bothPlanKm'])} km gereden. Bedrag klopt, geen actie nodig."
+                ),
+            }
+        )
     if km_checks:
         listed = "; ".join(
             f"{datetime.strptime(item['date'], '%Y-%m-%d').strftime('%d-%m-%Y')} {item['plate']} "

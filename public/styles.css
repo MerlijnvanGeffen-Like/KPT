@@ -224,6 +224,7 @@ label input[type="text"], label input[type="password"] { display: block; width: 
 .week-check ul { margin: 0; padding-left: 18px; }
 .week-check li + li { margin-top: 4px; }
 .week-check li.note-error { color: #b91c1c; font-weight: 650; }
+.week-check li.note-info { color: #166534; }
 .km-warning {
   display: inline-block;
   margin-left: 8px;

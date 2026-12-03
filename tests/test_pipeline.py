@@ -421,6 +421,49 @@ class PipelineTests(unittest.TestCase):
         vos = list_pdf_customers("Week 47-2026", uploaded)["customers"][0]
         self.assertEqual(vos["kmWarnings"], 1)
 
+    def test_trip_running_into_next_day_is_explained_not_flagged(self):
+        """BB-318-Z week 47: 's avonds op 19-11 al naar Heerenveen voor de rit van 20-11."""
+        import openpyxl
+
+        from kpt.core import _week_pdf_rows
+
+        workbook = openpyxl.Workbook()
+        first = workbook.active
+        first.title = "19-11-2026"
+        first.append(["Klant", "Auto", "Rit", "Omschrijving", "", "Km", "Kenteken"])
+        first.append(["U&B", "1", "153058", "Winterswijk-Uden-B&D", "", 262, "BB-318-Z"])
+        first.append(["U&B", "2", "153059", "Oss", "", 100, "99-BSF-4"])
+        second = workbook.create_sheet("20-11-2026")
+        second.append(["Klant", "Auto", "Rit", "Omschrijving", "", "Km", "Kenteken"])
+        second.append(["U&B", "1", "153189", "Heerenveen-Uden-B&D", "", 231, "BB-318-Z"])
+        second.append(["Vos", "2", "9", "Krefeld", "", 50, "99-BSF-4"])
+        buffer = BytesIO()
+        workbook.save(buffer)
+        report = "\n".join(
+            [
+                "Trx ID;Trx Date;Trx Time;Truck PlateNr;Trx Country;Distance KM;Total Amt (EUR);Billing Status;Entry Terminal",
+                "1;19/11/2026;10:00:00;BB-318-Z;DE;58.6;20.36;Billed;A57 - Goch - Kleve",
+                "2;19/11/2026;12:00:00;BB-318-Z;NL;47.2;7.36;Billed;Gennep",
+                "3;19/11/2026;18:28:15;BB-318-Z;NL;194.0;30.26;Billed;Veghel-Heerenveen",
+                "4;20/11/2026;10:55:58;BB-318-Z;NL;185.2;28.89;Billed;Heerenveen",
+                # 99-BSF-4: andere klant de volgende dag, dus wel een echte melding.
+                "5;19/11/2026;09:00:00;99-BSF-4;NL;120.0;18.72;Billed;A59",
+                "6;20/11/2026;09:00:00;99-BSF-4;NL;10.0;1.56;Billed;A59",
+            ]
+        )
+        uploaded = {
+            "Week 47-2026.xlsx": {"data": buffer.getvalue(), "mtime": 1, "kind": "planning"},
+            "report.csv": {"data": report.encode(), "mtime": 2, "kind": "report"},
+        }
+        meta, by_customer, _ = _week_pdf_rows("Week 47-2026", uploaded)
+        self.assertEqual([item["plate"] for item in meta["kmSpillover"]], ["BB-318-Z"])
+        self.assertEqual(meta["kmSpillover"][0]["bothTollKm"], 485.0)
+        self.assertEqual(meta["kmSpillover"][0]["bothPlanKm"], 493.0)
+        self.assertEqual([item["plate"] for item in meta["kmChecks"]], ["99-BSF-4"])
+        info = [note["text"] for note in meta["qualityNotes"] if note["level"] == "info"]
+        self.assertTrue(any("In orde: BB-318-Z (U&B)" in text and "geen actie nodig" in text for text in info))
+        self.assertFalse(any(row.get("kmCheck") for row in by_customer["U&B"] if row["plate"] == "BB-318-Z"))
+
     def test_customer_name_with_ampersand_is_printed_as_is(self):
         # Week 47: "Klant: U&B;" stond op de PDF; de & werd als opmaakcode gelezen.
         rows = [
